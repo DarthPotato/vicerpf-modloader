@@ -279,12 +279,26 @@ static DWORD WINAPI busy(void* path) {
     return 0;
 }
 
+// One patch file (the loader's PatchHeader, then BYTES) for the bytes at OFFSET of a game file holding TEXT.
+static void putPatch(const std::wstring& path, const std::string& text, uint64_t offset, const std::string& bytes, bool wrongStock = false, uint32_t zero = 0) {
+    put(path, "");
+    struct { char magic[8]; uint64_t offset, size; uint32_t length, zero; uint64_t stock; } head = {{'V', 'P', 'A', 'T', 'C', 'H', '0', '1'}, offset, text.size(),
+        static_cast<uint32_t>(bytes.size()), zero, 0xCBF29CE484222325ull};
+    for (char c : text.substr(static_cast<size_t>(offset), bytes.size())) head.stock = (head.stock ^ static_cast<uint8_t>(c)) * 0x100000001B3ull;
+    if (wrongStock) head.stock++;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    DWORD n = 0;
+    WriteFile(h, &head, sizeof head, &n, nullptr);
+    WriteFile(h, bytes.data(), static_cast<DWORD>(bytes.size()), &n, nullptr);
+    CloseHandle(h);
+}
+
 // harness.exe --mapped <folder with vicerpf_mods.dll and mapped-first-test.dll> <folder>\game\title.exe: a layer that maps
 // the title and binds its imports before it loads the mods. The image's name says nothing, and its entry point and import
 // directory are cleared in memory, so the loader has to know it by its .pdb's name and read the import slots from the .exe
 // on the command line. Other threads run while the loader hooks. The rebuilt and the loose file have to be read, and an
 // image that is mapped later must not be hooked as well. An open straight through Windows' CreateFileW, as such a layer's
-// DirectStorage makes, has to give the rebuilt file too.
+// DirectStorage makes, has to give the rebuilt file too, and the new bytes of a patched one, unless it can write.
 static int checkMapped(const std::wstring& dir, const wchar_t* exe) {
     const std::wstring added = L"added" + sep + L"new.rpf", g = L"G:" + sep, own = dir + sep + L"game" + sep + L"other.rpf";
     const std::wstring loose = dir + sep + L"loose" + sep + L"amod" + sep + L"common" + sep + L"data" + sep + L"version.txt";
@@ -293,6 +307,9 @@ static int checkMapped(const std::wstring& dir, const wchar_t* exe) {
     put(dir + sep + L"game" + sep + L"common.rpf", "ORIG");
     put(own, "OTHER");
     put(loose, "LOOSE-A");
+    const std::wstring ranges = dir + sep + L"game" + sep + L"ranges.rpf", patch = dir + sep + L"loose" + sep + L"amod" + sep + L"patch" + sep + L"ranges.rpf" + sep + L"a.bin";
+    put(ranges, "0123456789");
+    putPatch(patch, "0123456789", 4, "xyz");
     const std::wstring image = dir + sep + L"mapped-first-test.dll";
     if (!CopyFileW(image.c_str(), exe, FALSE)) { printf("FAIL: could not copy the stand-in to %S\n", exe); return 1; }
     SetEnvironmentVariableW(L"HARNESS_VODKA_GAME", (dir + sep + L"game").c_str());
@@ -320,8 +337,10 @@ static int checkMapped(const std::wstring& dir, const wchar_t* exe) {
     auto open = reinterpret_cast<Open>(GetProcAddress(game, "openIt"));
     const std::string a = first(open((g + L"common.rpf").c_str())), b = first(open((g + L"other.rpf").c_str())), n = first(open((g + added).c_str()));
     auto windows = reinterpret_cast<decltype(&CreateFileW)>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "CreateFileW"));
-    auto direct = [&](const std::wstring& path) { return first(windows(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr)); };
+    auto direct = [&](const std::wstring& path, DWORD access = GENERIC_READ) { return first(windows(path.c_str(), access, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr)); };
     const std::string da = direct(dir + sep + L"game" + sep + L"common.rpf"), db = direct(own);
+    const std::string pt = first(open((g + L"ranges.rpf").c_str())), pw = direct(ranges), pe = direct(ranges, GENERIC_READ | GENERIC_WRITE);
+    const bool patchOk = pt == "0123xyz789" && pw == "0123xyz789" && pe == "0123456789";
     std::string wrong;
     auto ask = reinterpret_cast<AttributesOf>(GetProcAddress(game, "attributesOf"));
     sameAttributes(ask, g + added, dir + sep + L"rpf" + sep + added, true, wrong);
@@ -331,29 +350,16 @@ static int checkMapped(const std::wstring& dir, const wchar_t* exe) {
     readV("common:/data/version.txt", true, lv);
     readV("common:/data/missing.txt", true, lm);
     DeleteFileW(loose.c_str());
+    DeleteFileW(patch.c_str());
     const std::wstring log = dir + sep + L"vicerpf_mods.log";
     const int images = logLines(log, "game image at "), said = logLines(log, "the game was mapped before the mods were loaded"),
               sent = logLines(log, "open (Windows) "), reads = logLines(log, "common.rpf 0x0 +0xF");  // the title's open and the direct one
     const bool ok = a == "MOD" && b == "OTHER" && n == "ADDED" && wrong.empty() && strcmp(lv, "LOOSE-A") == 0 && strcmp(lm, "ARCHIVE") == 0 &&
-                    da == "MOD" && db == "OTHER" && sent == 1 && reads == 2 && later && goOn && images == 1 && said == 1;
+                    da == "MOD" && db == "OTHER" && sent == 1 && reads == 2 && patchOk && later && goOn && images == 1 && said == 1;
     printf("%s: with the title mapped before the loader, common.rpf read %s, other.rpf read %s, an added one read %s, attributes %s%s, "
-           "a loose file read %s, one no mod has %s, straight through Windows %s and %s (%d sent on, %d reads logged), images hooked %d, the other threads %s\n",
-           ok ? "PASS" : "FAIL", a.c_str(), b.c_str(), n.c_str(), wrong.empty() ? "right" : "WRONG", wrong.c_str(), lv, lm, da.c_str(), db.c_str(), sent, reads, images, goOn ? "went on" : "STOPPED");
+           "a loose file read %s, one no mod has %s, straight through Windows %s and %s (%d sent on, %d reads logged), a patched file read %s, straight through Windows %s, for writing too %s, images hooked %d, the other threads %s\n",
+           ok ? "PASS" : "FAIL", a.c_str(), b.c_str(), n.c_str(), wrong.empty() ? "right" : "WRONG", wrong.c_str(), lv, lm, da.c_str(), db.c_str(), sent, reads, pt.c_str(), pw.c_str(), pe.c_str(), images, goOn ? "went on" : "STOPPED");
     return ok ? 0 : 1;
-}
-
-// One patch file (the loader's PatchHeader, then BYTES) for the bytes at OFFSET of a game file holding TEXT.
-static void putPatch(const std::wstring& path, const std::string& text, uint64_t offset, const std::string& bytes, bool wrongStock = false, uint32_t zero = 0) {
-    put(path, "");
-    struct { char magic[8]; uint64_t offset, size; uint32_t length, zero; uint64_t stock; } head = {{'V', 'P', 'A', 'T', 'C', 'H', '0', '1'}, offset, text.size(),
-        static_cast<uint32_t>(bytes.size()), zero, 0xCBF29CE484222325ull};
-    for (char c : text.substr(static_cast<size_t>(offset), bytes.size())) head.stock = (head.stock ^ static_cast<uint8_t>(c)) * 0x100000001B3ull;
-    if (wrongStock) head.stock++;
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-    DWORD n = 0;
-    WriteFile(h, &head, sizeof head, &n, nullptr);
-    WriteFile(h, bytes.data(), static_cast<DWORD>(bytes.size()), &n, nullptr);
-    CloseHandle(h);
 }
 
 static uint64_t ticks(const FILETIME& t) { return static_cast<uint64_t>(t.dwHighDateTime) << 32 | t.dwLowDateTime; }

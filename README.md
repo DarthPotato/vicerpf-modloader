@@ -322,8 +322,9 @@ there's no PC build.
 larp-more-better maps the title first too, and its DirectStorage opens the archives itself, through Windows'
 `CreateFileW` and not the one the title imports. With the title's hook alone it read the original archive at the
 rebuilt one's offsets: a zlib chunk failed and the title stopped on an assertion. So for a layer that maps the title
-first, Windows' `CreateFileW` (kernelbase) is hooked too when there are rebuilt files, and it redirects the same paths.
-The log names these opens `open (Windows)`. `harness.exe --mapped` checks this too.
+first, Windows' `CreateFileW` (kernelbase) is hooked too when there are rebuilt or patched files. It redirects the same
+paths and follows the handles of patched files. The log names the redirected opens `open (Windows)`. `harness.exe
+--mapped` checks both.
 
 The hook doesn't go on the entry point's own bytes. The title's entry point is MSVC's `mainCRTStartup`: `sub rsp,28h`,
 a call, `add rsp,28h`, then a jump on to the C runtime's start-up (0x56A1EC8 jumping to 0x56A1D54 in 1.0.2.1). The

@@ -12,7 +12,7 @@
 // CreateFileW and CreateFile2 the title imports (VIctory's own, which its DirectStorage OpenFile goes
 // through too), and the GetFileAttributesW and GetFileAttributesExW it calls before it opens an archive.
 // A title that is mapped and bound already when this DLL is loaded is hooked right away (mappedGame), and Windows' own
-// CreateFileW with it when there are rebuilt files, for a layer whose DirectStorage opens the archives itself.
+// CreateFileW with it when there are rebuilt or patched files, for a layer whose DirectStorage opens the archives itself.
 // Log: vicerpf_mods.log beside the DLL, with every .rpf and .ttpf the game opens, and (the
 // first 200,000) reads of the rebuilt files: their offsets show which entries the game used.
 #include <windows.h>
@@ -831,12 +831,18 @@ HANDLE WINAPI hkCreateW(LPCWSTR path, DWORD access, DWORD share, LPSECURITY_ATTR
 // larp-more-better's DirectStorage opens the archives itself, through Windows' own CreateFileW and not the one the title
 // imports. With the title's hook alone it read the original archive at the rebuilt one's offsets. So for a layer that maps
 // the title before it loads the mods, Windows' CreateFileW is hooked too. Every CreateFileW in the process ends there,
-// the title's and this loader's own as well, so only the ones sent to a rebuilt file are logged.
+// the title's and this loader's own as well, so only the ones sent to a rebuilt file are logged. A patched file's handle is
+// followed from here too.
 bool g_mappedFirst = false;
 CreateW g_windowsCreateW = nullptr;
 HANDLE WINAPI hkWindowsCreateW(LPCWSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disp, DWORD flags, HANDLE tmpl) {
     const wchar_t* mod = path && !(access & (GENERIC_WRITE | GENERIC_ALL)) ? listedMod(belowGame(path)) : nullptr;
-    if (!mod) return g_windowsCreateW(path, access, share, sa, disp, flags, tmpl);
+    if (!mod) {
+        PatchedFile* patched = patchedFor(path, access);
+        HANDLE stock = g_windowsCreateW(path, access, share, sa, disp, flags, tmpl);
+        rememberPatched(stock, patched);
+        return stock;
+    }
     logf(L"open (Windows) %s\n  -> %s", path, mod);
     HANDLE h = g_windowsCreateW(mod, access, share | FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, sa, disp, flags, tmpl);
     if (fallBack(h, mod, path)) return g_windowsCreateW(path, access, share, sa, disp, flags, tmpl);
